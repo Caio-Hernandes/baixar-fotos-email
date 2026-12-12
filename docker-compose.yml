@@ -1,0 +1,11 @@
+services:
+  extrator:
+    build: .
+    env_file:
+      - .env
+    environment:
+      OUTPUT_PATH: /app/output
+    volumes:
+      - "${OUTPUT_PATH:-./output}:/app/output"
+    stdin_open: true
+    tty: true
