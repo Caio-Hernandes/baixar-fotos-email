@@ -1,7 +1,8 @@
 # Credenciais
 .env
 .env.*
-!.env.example
+!.env.imap.example
+!.env.mbox.example
 
 # Python
 __pycache__/

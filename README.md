@@ -1,200 +1,86 @@
-# IMAP Photo Extractor
+# Email Photo Extractor
 
-Pipeline desenvolvido em Python para recuperação automatizada de imagens
-armazenadas em caixas de e-mail via IMAP, com processamento em lotes,
-extração seletiva de anexos, deduplicação por SHA-256 e retomada incremental.
+Pipeline desenvolvido em Python para extração automatizada de imagens
+de caixas de e-mail, com suporte a múltiplas fontes de ingestão,
+deduplicação por SHA-256, processamento incremental e preservação
+da hierarquia original de pastas.
 
-O projeto nasceu da necessidade de recuperar fotografias de um acervo
-familiar de aproximadamente 20 anos de e-mails, evitando o download
-desnecessário de mensagens e o armazenamento de arquivos duplicados.
+O projeto surgiu da necessidade de recuperar fotografias de um
+acervo familiar de aproximadamente 20 anos de e-mails.
 
 ## Funcionalidades
 
-- Conexão IMAP segura via SSL/TLS.
-- Acesso às caixas de e-mail em modo somente leitura.
-- Processamento de mensagens em lotes.
-- Análise de estruturas MIME através de BODYSTRUCTURE.
-- Download seletivo de anexos de imagem.
+- Extração de imagens via IMAP ou arquivos MBOX.
+- Suporte a arquivos locais do Mozilla Thunderbird.
+- Download seletivo de anexos via IMAP.
+- Parser recursivo de estruturas MIME.
 - Fallback para download integral de mensagens.
-- Deduplicação de imagens utilizando SHA-256.
+- Processamento em lotes no modo IMAP.
+- Deduplicação por SHA-256.
 - Persistência de progresso utilizando SQLite.
-- Retomada incremental após interrupções.
-- Organização automática das imagens por ano.
-- Preservação dos nomes originais dos arquivos.
-- Logs de execução, velocidade e estimativa de conclusão (ETA).
+- Retomada após interrupções.
+- Preservação da hierarquia original de pastas.
+- Decodificação de nomes de pastas em IMAP Modified UTF-7.
+- Organização configurável dos arquivos extraídos.
+- Logs e estatísticas de processamento.
 - Configuração por variáveis de ambiente.
-- Execução local ou em containers Docker.
-
-## Benchmark de desempenho
-
-Testes realizados em 12/12/2026, utilizando uma conta Gmail com
-2.749 mensagens, uma conexão IMAP e lotes de 200 mensagens.
-
-Foram avaliados três cenários:
-
-- **Full Scan:** download integral de todas as mensagens.
-- **Extração otimizada:** análise MIME e download seletivo,
-  utilizando um diretório de saída novo.
-- **Execução incremental:** consulta ao checkpoint SQLite após
-  o processamento anterior das mensagens.
-
-### Comparação de desempenho
-
-| Indicador | Full Scan | Otimizado | Incremental |
-| --- | ---: | ---: | ---: |
-| Mensagens verificadas | 2.749 | 2.749 | 2.749 |
-| Mensagens processadas | 2.749 | 2.749 | 0 |
-| Mensagens ignoradas pelo checkpoint | 0 | 0 | 2.749 |
-| Downloads integrais | 2.749 | 136 | 0 |
-| Extrações parciais | 0 | 3 | 0 |
-| Mensagens filtradas | 0 | 2.610 | 0 |
-| Velocidade média | 3,6 e-mails/s | 16,5 e-mails/s | 1.205,6 e-mails/s |
-| Tempo aproximado | 12min 44s* | 2min 47s | 3s |
-| Fotos únicas registradas | 4 | 4 | 4 |
-| Erros registrados | 0 | 0 | 0 |
-
-*Tempo do Full Scan estimado a partir da velocidade observada.
-
-### Ganhos de desempenho
-
-A estratégia otimizada apresentou:
-
-- Aumento de aproximadamente 4,58x na velocidade de processamento.
-- Redução estimada de 78,2% no tempo de execução.
-- Redução de aproximadamente 95,1% nos downloads integrais.
-- Filtragem de aproximadamente 95% das mensagens.
-- Nenhum erro registrado durante o benchmark.
-
-Em um teste otimizado anterior, a aplicação atingiu uma média
-de 25,7 e-mails por segundo.
-
-A execução incremental verificou mais de 1.200 mensagens por
-segundo, sem precisar baixar novamente os e-mails já processados.
-
-> A velocidade incremental representa consultas ao checkpoint,
-> não a velocidade efetiva de download de mensagens ou imagens.
-
-### Projeção de escalabilidade
-
-Estimativas baseadas nas velocidades médias observadas.
-
-| Quantidade de e-mails | Full Scan | Otimizado | Incremental** |
-| ---: | ---: | ---: | ---: |
-| 10.000 | 46min | 10min | 8s |
-| 25.000 | 1h 56min | 25min | 21s |
-| 50.000 | 3h 51min | 50min | 41s |
-| 100.000 | 7h 43min | 1h 41min | 1min 23s |
-| 200.000 | 15h 26min | 3h 22min | 2min 46s |
-
-**Considerando todas as mensagens previamente processadas.
-
-Os resultados são estimativas lineares e podem variar conforme:
-
-- Latência da conexão.
-- Provedor de e-mail.
-- Quantidade e tamanho dos anexos.
-- Complexidade das estruturas MIME.
-- Limites de requisições do servidor IMAP.
-- Capacidade de processamento e armazenamento.
-
-Os testes não representam um benchmark controlado de infraestrutura.
-O volume de dados transferidos e o consumo de memória ainda não
-foram mensurados.
+- Suporte a Docker.
 
 ## Arquitetura
 
 ```mermaid
 flowchart TD
-    A[Conexão IMAP SSL] --> B[UID SEARCH]
-    B --> C{Checkpoint SQLite}
-    C -->|Já processado| D[Ignorar mensagem]
-    C -->|Pendente| E[BODYSTRUCTURE em lotes]
-    E --> F{Plano de extração}
-    F -->|Sem imagens identificadas| G[Registrar progresso]
-    F -->|Imagem MIME| H[Download parcial BODY.PEEK]
-    F -->|Estrutura desconhecida| I[Download integral]
-    H -->|Falha de interpretação| I
-    H --> J[Parser MIME]
-    I --> J
-    J --> K[Calcular SHA-256]
-    K --> L{Hash registrado e arquivo existente?}
-    L -->|Sim| M[Contabilizar duplicata]
-    L -->|Não| N[Salvar imagem]
-    N --> O[Registrar hash no SQLite]
-    O --> G
-    M --> G
+    A[Servidor IMAP] --> C[Análise BODYSTRUCTURE]
+    B[Thunderbird / MBOX] --> F[Parser MIME]
+
+    C --> D{Estratégia de download}
+    D -->|Seletivo| E[Download parcial]
+    D -->|Fallback| G[Download integral]
+    D -->|Sem imagens| K[Checkpoint SQLite]
+
+    E --> F
+    G --> F
+
+    F --> H[Extração de imagens]
+    H --> I[Deduplicação SHA-256]
+    I --> J[Organização e armazenamento]
+    J --> K
 ```
 
-### Extração seletiva
+A aplicação possui duas fontes de ingestão independentes,
+compartilhando a lógica de extração, deduplicação,
+organização e persistência.
 
-Em vez de baixar todas as mensagens integralmente, a aplicação
-consulta inicialmente suas estruturas MIME utilizando BODYSTRUCTURE.
+### IMAP
 
-A partir dessas informações, determina se a mensagem pode ser
-filtrada, se permite a extração seletiva de anexos ou se exige
-download integral.
+Conecta-se diretamente ao servidor de e-mail utilizando IMAP
+sobre TLS.
 
-Estruturas desconhecidas, tipos MIME genéricos e mensagens
-encaminhadas podem utilizar o fallback para download integral.
+A estratégia otimizada analisa a estrutura MIME das mensagens
+antes de realizar o download, evitando transferências integrais
+desnecessárias.
 
-### Deduplicação
+### MBOX
 
-Cada imagem extraída recebe um hash SHA-256 calculado a partir
-de seu conteúdo binário.
+Processa arquivos de e-mail armazenados localmente pelo
+Thunderbird ou provenientes de backups no formato MBOX.
 
-O hash é consultado no SQLite antes da gravação do arquivo.
-
-Caso a imagem já esteja registrada e o arquivo correspondente
-exista, uma nova cópia não será gravada.
-
-A deduplicação independe do nome original do arquivo.
-
-### Processamento incremental
-
-O SQLite mantém o registro das mensagens processadas utilizando:
-
-- Conta de e-mail.
-- Pasta IMAP.
-- UIDVALIDITY.
-- UID da mensagem.
-- Regras de extração utilizadas.
-
-Em execuções posteriores, mensagens já processadas são ignoradas,
-evitando downloads e análises desnecessárias.
-
-Caso a aplicação seja interrompida, o processamento poderá ser
-retomado utilizando o mesmo diretório de saída.
-
-Mensagens que apresentaram erros permanecem pendentes para
-tentativas posteriores.
+Não necessita de conexão com a internet ou credenciais
+de e-mail durante a extração.
 
 ## Tecnologias
 
-- Python
-- IMAP / IMAP4_SSL
+- Python 3.10+
+- IMAP / IMAP4 SSL
 - MIME
+- MBOX
 - SQLite
 - SHA-256
 - python-dotenv
 - Docker
 - Docker Compose
-- Logging
 
-## Estrutura do projeto
-
-```text
-baixar-fotos-email/
-├── main.py
-├── requirements.txt
-├── Dockerfile
-├── compose.yaml
-├── .dockerignore
-├── .gitignore
-├── .env.example
-└── README.md
-```
-
-## Instalação e configuração
+## Instalação
 
 Clone o repositório:
 
@@ -203,28 +89,76 @@ git clone https://github.com/Caio-Hernandes/baixar-fotos-email.git
 cd baixar-fotos-email
 ```
 
-### Configuração das variáveis de ambiente
-
-No Windows (PowerShell):
-
-```powershell
-Copy-Item .env.example .env
-```
-
-No Linux ou macOS:
+Crie um ambiente virtual:
 
 ```bash
-cp .env.example .env
+python -m venv .venv
+```
+
+Windows:
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+```
+
+Linux/macOS:
+
+```bash
+source .venv/bin/activate
+```
+
+Instale as dependências:
+
+```bash
+pip install -r requirements.txt
+```
+
+## Configuração
+
+A aplicação utiliza um arquivo `.env`.
+
+Existem dois modelos disponíveis:
+
+- `.env.imap.example`
+- `.env.mbox.example`
+
+Escolha o modelo correspondente à fonte de ingestão desejada
+e copie seu conteúdo para `.env`.
+
+## Modo 1 — IMAP
+
+Indicado para contas que permitem autenticação IMAP
+por senha de aplicativo.
+
+### Configuração
+
+Windows:
+
+```powershell
+Copy-Item .env.imap.example .env
+```
+
+Linux/macOS:
+
+```bash
+cp .env.imap.example .env
 ```
 
 Edite o arquivo `.env`:
 
 ```dotenv
+SOURCE_TYPE=imap
+
 EMAIL=seu_email@gmail.com
-APP_PASSWORD=
-OUTPUT_PATH=./output
+APP_PASSWORD=sua_senha_de_aplicativo
 IMAP_HOST=
 IMAP_PORT=993
+
+OUTPUT_PATH=./output
+
+ORGANIZATION_MODE=year
+DEDUPLICATION_MODE=global
+
 INCLUDE_INLINE=true
 FULL_SCAN=false
 TEST_LIMIT=
@@ -233,519 +167,381 @@ MAX_ATTEMPTS=3
 TIMEOUT=90
 ```
 
-### Variáveis disponíveis
+### Provedores
 
-| Variável | Padrão | Descrição |
+| Provedor | Servidor IMAP | Porta |
 | --- | --- | --- |
-| EMAIL | - | Endereço de e-mail da conta |
-| APP_PASSWORD | Vazio | Senha de aplicativo |
-| OUTPUT_PATH | ./output | Diretório de armazenamento |
-| IMAP_HOST | Automático | Servidor IMAP personalizado |
-| IMAP_PORT | 993 | Porta do servidor IMAP |
-| INCLUDE_INLINE | true | Inclui imagens incorporadas |
-| FULL_SCAN | false | Ativa o download integral |
-| TEST_LIMIT | Vazio | Limita a quantidade de mensagens por pasta |
-| BATCH_SIZE | 200 | Quantidade de mensagens por lote |
-| MAX_ATTEMPTS | 3 | Tentativas em falhas de conexão ou I/O |
-| TIMEOUT | 90 | Timeout da conexão em segundos |
+| Gmail | imap.gmail.com | 993 |
+| Yahoo | imap.mail.yahoo.com | 993 |
 
-Caso APP_PASSWORD esteja vazio, a senha será solicitada
-interativamente durante a execução, sem exibição no terminal.
+Gmail e Yahoo possuem detecção automática do servidor
+com base no domínio do endereço de e-mail.
 
-### Configuração do diretório de saída
-
-É possível utilizar um diretório relativo:
-
-```dotenv
-OUTPUT_PATH=./output
-```
-
-Ou um diretório absoluto no Windows:
-
-```dotenv
-OUTPUT_PATH=C:/FotosEmail
-```
-
-No Linux:
-
-```dotenv
-OUTPUT_PATH=/home/usuario/fotos-email
-```
-
-O diretório será criado automaticamente, caso não exista.
-
-Utilize preferencialmente um diretório separado para cada conta.
-
-## Autenticação
+Outros provedores podem ser configurados manualmente,
+desde que sejam compatíveis com a autenticação utilizada.
 
 ### Gmail
 
-1. Acesse as configurações de segurança da conta Google.
-2. Habilite a verificação em duas etapas.
-3. Gere uma senha de aplicativo, caso a conta permita.
-4. Utilize a senha gerada no arquivo `.env` ou no terminal.
-
-Link:
+1. Habilite a verificação em duas etapas.
+2. Gere uma senha de aplicativo, caso disponível.
+3. Configure EMAIL e APP_PASSWORD.
 
 https://myaccount.google.com/apppasswords
 
-O servidor IMAP será identificado automaticamente:
+### Yahoo
 
-```text
-imap.gmail.com:993
-```
-
-### Yahoo Mail
-
-Acesse as configurações de segurança:
+Utilize uma senha de aplicativo, caso a conta disponibilize
+essa opção.
 
 https://login.yahoo.com/account/security
 
-Gere uma senha de aplicativo, caso essa opção esteja disponível.
+Caso não seja possível gerar uma senha de aplicativo,
+utilize o modo MBOX com o Thunderbird.
 
-Servidor IMAP:
+A autenticação OAuth2 não está implementada diretamente
+na aplicação Python.
 
-```text
-imap.mail.yahoo.com:993
-```
+### Execução
 
-Algumas contas Yahoo não disponibilizam a geração de senhas
-de aplicativo.
-
-A compatibilidade com Yahoo ainda não foi homologada em uma
-extração real. A autenticação via OAuth não está implementada.
-
-### Outros provedores
-
-Configure manualmente o servidor e a porta:
-
-```dotenv
-IMAP_HOST=imap.exemplo.com
-IMAP_PORT=993
-```
-
-A compatibilidade depende do suporte IMAP e dos mecanismos
-de autenticação disponibilizados pelo provedor.
-
-## Executando localmente
-
-### Requisitos
-
-- Python 3.10 ou superior.
-- pip.
-- Acesso autorizado à conta de e-mail.
-- Conexão com a internet.
-
-O único pacote Python externo necessário é o `python-dotenv`.
-
-### Windows
-
-Instale as dependências:
-
-```powershell
-python -m pip install -r requirements.txt
-```
-
-Execute a aplicação:
-
-```powershell
+```bash
 python main.py
 ```
 
-### Windows com ambiente virtual (recomendado)
+## Modo 2 — Thunderbird / MBOX
 
-```powershell
-python -m venv .venv
-```
+Indicado para contas que não disponibilizam autenticação
+IMAP por senha de aplicativo ou para processamento de
+backups locais de e-mails.
 
-Instale as dependências no ambiente virtual:
+### Preparação do Thunderbird
 
-```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-```
+1. Instale o Mozilla Thunderbird.
+2. Adicione sua conta de e-mail utilizando IMAP.
+3. Realize a autenticação disponibilizada pelo provedor.
+4. Habilite o armazenamento local de todas as mensagens.
+5. Selecione todas as pastas que deseja sincronizar.
+6. Aguarde a conclusão da sincronização.
+7. Feche o Thunderbird antes de executar o extrator.
 
-Execute:
+https://www.thunderbird.net/
 
-```powershell
-.\.venv\Scripts\python.exe main.py
-```
+### Localização dos arquivos
 
-### Linux e macOS
-
-Crie o ambiente virtual:
-
-```bash
-python3 -m venv .venv
-```
-
-Instale as dependências:
-
-```bash
-.venv/bin/python -m pip install -r requirements.txt
-```
-
-Execute:
-
-```bash
-.venv/bin/python main.py
-```
-
-### Erro de dependência
-
-Caso seja apresentado o erro:
+No Windows, os perfis do Thunderbird normalmente estão em:
 
 ```text
-ModuleNotFoundError: No module named 'dotenv'
+%APPDATA%\Thunderbird\Profiles\
 ```
 
-Instale as dependências no mesmo ambiente Python utilizado
-para executar a aplicação:
-
-```bash
-python -m pip install -r requirements.txt
-```
-
-As dependências instaladas dentro do Docker não são
-compartilhadas com o Python instalado no computador.
-
-## Executando com Docker
-
-### Requisitos
-
-- Docker.
-- Docker Compose V2.
-- Docker Desktop em execução, caso esteja utilizando Windows.
-- Arquivo `.env` configurado.
-
-Não é necessário instalar Python ou suas dependências
-diretamente no computador.
-
-### Construir a imagem
-
-```bash
-docker compose build
-```
-
-### Executar a aplicação
-
-```bash
-docker compose run --rm extrator
-```
-
-Caso APP_PASSWORD esteja vazio, informe a senha de aplicativo
-quando solicitada no terminal.
-
-O parâmetro `--rm` remove automaticamente o container após
-o encerramento da aplicação.
-
-### Construir e executar
-
-Para construir a imagem e executar em um único comando:
-
-```bash
-docker compose run --rm --build extrator
-```
-
-Utilize esse comando após alterações no `main.py`,
-no Dockerfile ou nas dependências.
-
-Alterações apenas no `.env` não exigem reconstrução da imagem.
-
-### Persistência dos dados
-
-O Docker Compose utiliza um bind mount para compartilhar
-o diretório de saída entre o container e o computador.
-
-```yaml
-services:
-  extrator:
-    build: .
-    env_file:
-      - .env
-    environment:
-      OUTPUT_PATH: /app/output
-    volumes:
-      - "${OUTPUT_PATH:-./output}:/app/output"
-    stdin_open: true
-    tty: true
-```
-
-O caminho configurado em OUTPUT_PATH corresponde ao diretório
-no computador.
-
-Internamente, o container utiliza `/app/output`.
-
-Exemplo:
-
-```dotenv
-OUTPUT_PATH=C:/FotosEmail
-```
+Exemplo de diretório de uma conta Yahoo:
 
 ```text
-Computador                  Container
-
-C:/FotosEmail      <---->   /app/output
+Thunderbird/
+└── Profiles/
+    └── perfil.default-release/
+        └── ImapMail/
+            └── imap.mail.yahoo.com/
+                ├── INBOX
+                ├── INBOX.msf
+                ├── Familia
+                ├── Familia.msf
+                └── Familia.sbd/
+                    ├── Natal
+                    └── Natal.msf
 ```
 
-As imagens, o banco SQLite e os logs permanecem no computador
-mesmo após a remoção do container.
+Os arquivos MBOX armazenam mensagens completas, incluindo
+anexos codificados em MIME.
 
-É possível alternar entre execução local e Docker utilizando
-o mesmo diretório de saída, preservando o progresso.
+Os arquivos `.msf` são índices do Thunderbird e não são
+utilizados como fonte de mensagens.
 
-Evite executar duas instâncias simultaneamente utilizando
-o mesmo diretório e banco de progresso.
+Os diretórios `.sbd` representam subpastas.
 
-## Modos de execução
+A aplicação identifica arquivos MBOX pelo conteúdo,
+sem depender exclusivamente da extensão do arquivo.
 
-### Modo otimizado (recomendado)
+### Configuração
 
-```dotenv
-FULL_SCAN=false
+Windows:
+
+```powershell
+Copy-Item .env.mbox.example .env
 ```
 
-Utiliza análise MIME, filtragem de mensagens, extração seletiva
-e fallback para download integral.
+Linux/macOS:
 
-É o modo recomendado para grandes caixas de e-mail.
-
-### Full Scan
-
-```dotenv
-FULL_SCAN=true
+```bash
+cp .env.mbox.example .env
 ```
 
-Desativa a filtragem e a extração seletiva, realizando o
-download integral das mensagens pendentes.
-
-Útil para:
-
-- Validação da estratégia otimizada.
-- Investigação de estruturas MIME desconhecidas.
-- Comparação de desempenho.
-- Verificação da completude da extração.
-
-O Full Scan possui uma chave de checkpoint diferente
-do modo otimizado.
-
-Alterar esse parâmetro pode fazer com que mensagens
-anteriormente processadas sejam analisadas novamente.
-
-### Modo de teste
-
-Para processar apenas os últimos 100 UIDs de cada pasta:
+Edite o arquivo `.env`:
 
 ```dotenv
-TEST_LIMIT=100
-```
+SOURCE_TYPE=mbox
 
-Para remover a limitação:
+MBOX_PATH=C:/caminho/para/arquivos/mbox
+OUTPUT_PATH=./output
 
-```dotenv
+ORGANIZATION_MODE=folder_year
+DEDUPLICATION_MODE=folder
+
+INCLUDE_INLINE=true
 TEST_LIMIT=
+BATCH_SIZE=200
 ```
 
-As mensagens processadas durante o teste permanecem
-registradas no SQLite.
+MBOX_PATH deve apontar para o diretório que contém
+os arquivos MBOX.
+
+OUTPUT_PATH deve apontar para um diretório separado
+do armazenamento original do Thunderbird.
+
+### Execução
+
+```bash
+python main.py
+```
 
 ## Organização dos arquivos
 
-As imagens são organizadas automaticamente por ano.
+A variável ORGANIZATION_MODE determina como as imagens
+extraídas serão organizadas.
+
+| Modo | Estrutura |
+| --- | --- |
+| year | Ano / Imagem |
+| folder | Pasta original / Imagem |
+| folder_year | Pasta original / Ano / Imagem |
+| year_folder | Ano / Pasta original / Imagem |
+
+### Organização por ano
 
 ```text
 output/
-├── 2006/
-│   ├── familia.jpg
-│   └── aniversario.png
+├── 2008/
+│   └── foto.jpg
 ├── 2015/
 │   └── viagem.jpg
-├── 2023/
-│   ├── foto.jpg
-│   └── foto_1.jpg
-├── 2026/
-│   └── imagem.png
-├── extracao.log
-└── progresso.sqlite3
+└── 2026/
+    └── familia.png
 ```
 
-O ano é obtido através da INTERNALDATE do servidor IMAP,
-não necessariamente da data em que a fotografia foi tirada.
-
-Os nomes originais são preservados quando possível.
-
-Caso dois arquivos diferentes possuam o mesmo nome,
-um sufixo numérico será acrescentado.
+### Organização por pasta e ano
 
 ```text
-foto.jpg
-foto_1.jpg
-foto_2.jpg
+output/
+├── INBOX/
+│   └── 2020/
+│       └── foto.jpg
+├── Família/
+│   ├── 2010/
+│   │   └── viagem.jpg
+│   └── Natal/
+│       └── 2015/
+│           └── familia.jpg
+└── Amigos/
+    └── 2018/
+        └── encontro.jpg
 ```
 
-Imagens sem nome recebem um nome derivado do hash.
+A hierarquia original das subpastas é preservada.
+
+No modo IMAP, o ano é obtido pelo INTERNALDATE da mensagem.
+
+No modo MBOX, o ano é obtido pelo cabeçalho Date.
+
+Mensagens sem uma data válida podem ser organizadas
+no diretório ano_desconhecido.
+
+## Deduplicação
+
+As imagens são identificadas pelo hash SHA-256 de seu
+conteúdo binário, independentemente do nome do arquivo.
+
+A variável DEDUPLICATION_MODE define o escopo da
+deduplicação.
+
+| Modo | Comportamento |
+| --- | --- |
+| global | Uma cópia de cada imagem no acervo |
+| folder | Uma cópia de cada imagem por pasta original |
+| none | Preserva ocorrências distintas das imagens |
+
+O modo folder é especialmente útil para acervos organizados
+manualmente, pois permite manter uma mesma fotografia
+em diferentes categorias.
+
+Arquivos diferentes com nomes iguais recebem sufixos
+para evitar sobrescrita.
+
+## Processamento incremental
+
+O SQLite registra o progresso das mensagens processadas
+e os hashes das imagens extraídas.
+
+No modo IMAP, a identificação das mensagens considera:
+
+- Conta de e-mail.
+- Pasta.
+- UIDVALIDITY.
+- UID.
+- Regras de processamento.
+
+No modo MBOX, a identificação considera:
+
+- Diretório de origem.
+- Arquivo MBOX.
+- Hash da mensagem.
+- Ocorrência da mensagem.
+- Regras de processamento.
+
+Em uma nova execução, mensagens já registradas podem
+ser ignoradas.
+
+O modo MBOX ainda necessita de validação prática em
+cenários de alteração e compactação dos arquivos.
+
+Recomenda-se utilizar um diretório de saída separado
+para cada conta e configuração de extração.
+
+## Variáveis de ambiente
+
+| Variável | Padrão | Descrição |
+| --- | --- | --- |
+| SOURCE_TYPE | imap | Fonte IMAP ou MBOX |
+| EMAIL | — | Endereço de e-mail |
+| APP_PASSWORD | — | Senha de aplicativo |
+| IMAP_HOST | Automático | Servidor IMAP |
+| IMAP_PORT | 993 | Porta IMAP |
+| MBOX_PATH | — | Diretório dos arquivos MBOX |
+| OUTPUT_PATH | ./output | Diretório de saída |
+| ORGANIZATION_MODE | year | Organização dos arquivos |
+| DEDUPLICATION_MODE | global | Escopo da deduplicação |
+| INCLUDE_INLINE | true | Inclui imagens incorporadas |
+| FULL_SCAN | false | Download integral via IMAP |
+| TEST_LIMIT | Vazio | Limite de mensagens por pasta |
+| BATCH_SIZE | 200 | Tamanho do lote ou intervalo de log |
+| MAX_ATTEMPTS | 3 | Tentativas em falhas de conexão |
+| TIMEOUT | 90 | Timeout da conexão IMAP em segundos |
+
+EMAIL, APP_PASSWORD, IMAP_HOST, IMAP_PORT, FULL_SCAN,
+MAX_ATTEMPTS e TIMEOUT são configurações específicas
+do modo IMAP.
+
+MBOX_PATH é utilizado exclusivamente no modo MBOX.
+
+## Execução com Docker
+
+### IMAP
+
+Configure o arquivo `.env` e execute:
+
+```bash
+docker compose up --build
+```
+
+Os arquivos extraídos serão armazenados no diretório
+configurado em OUTPUT_PATH.
+
+### MBOX
+
+Além do volume de saída, é necessário montar o diretório
+de origem dos arquivos MBOX no container.
+
+O diretório de origem deve ser montado preferencialmente
+em modo somente leitura.
+
+Exemplo de execução direta:
+
+```bash
+docker build -t email-photo-extractor .
+```
+
+```powershell
+docker run --rm -it --env-file .env -e MBOX_PATH=/app/mbox -e OUTPUT_PATH=/app/output -v "C:/EmailsYahoo:/app/mbox:ro" -v "C:/FotosYahoo:/app/output" email-photo-extractor
+```
+
+Substitua os caminhos pelos diretórios correspondentes
+ao seu ambiente.
+
+## Benchmark
+
+Os testes abaixo foram realizados com a versão V3
+utilizando uma conta Gmail real.
+
+### Processamento otimizado
+
+| Indicador | Resultado |
+| --- | ---: |
+| Mensagens analisadas | 2.749 |
+| Mensagens filtradas | 2.610 |
+| Downloads integrais | 136 |
+| Downloads parciais | 3 |
+| Imagens extraídas | 4 |
+| Duplicatas | 0 |
+| Erros | 0 |
+| Tempo aproximado | 2min 47s |
+| Taxa de processamento | 16,5 e-mails/s |
+
+### Comparação de estratégias
+
+| Estratégia | Mensagens/s | Tempo aproximado |
+| --- | ---: | ---: |
+| Download integral | 3,6 | 12min 44s |
+| Download seletivo | 16,5 | 2min 47s |
+| Processamento incremental | 1.205,6 | 3s |
+
+A estratégia seletiva apresentou uma taxa de processamento
+aproximadamente 4,6 vezes superior à varredura integral.
+
+O processamento incremental representa a verificação
+de mensagens previamente registradas, sem necessidade
+de baixar novamente seu conteúdo.
+
+Os testes otimizado e integral identificaram a mesma
+quantidade total de imagens únicas registradas.
+Os conjuntos de hashes não foram comparados.
+
+Os resultados podem variar conforme o provedor, conexão,
+tamanho das mensagens e características do acervo.
+
+Esses resultados correspondem à V3 via IMAP.
+O benchmark do modo MBOX ainda está pendente.
 
 ## Logs e monitoramento
 
-Durante a execução, a aplicação registra:
+A aplicação registra informações como:
 
-- Quantidade de mensagens.
-- Percentual de progresso.
-- Velocidade média de processamento.
-- Estimativa de tempo restante.
-- Imagens salvas.
-- Duplicatas identificadas.
+- Mensagens processadas.
+- Mensagens ignoradas pelo checkpoint.
+- Mensagens filtradas no modo IMAP.
+- Downloads integrais e parciais.
+- Imagens extraídas.
+- Imagens duplicadas.
 - Erros de processamento.
+- Velocidade de processamento.
 
-Exemplo de resultado de uma extração otimizada:
-
-```text
-2749/2749 (100.0%) | 16.5 emails/s | ETA 0s
-```
-
-```python
-{
-    'processed': 2749,
-    'skipped': 0,
-    'downloaded': 136,
-    'partial': 3,
-    'filtered': 2610,
-    'saved': 4,
-    'duplicates': 0,
-    'errors': 0
-}
-```
-
-### Indicadores
-
-| Indicador | Descrição |
-| --- | --- |
-| processed | Mensagens processadas com sucesso |
-| skipped | Mensagens ignoradas pelo checkpoint |
-| downloaded | Mensagens baixadas integralmente |
-| partial | Mensagens com extração parcial |
-| filtered | Mensagens descartadas pela triagem MIME |
-| saved | Novas imagens gravadas |
-| duplicates | Imagens repetidas identificadas na sessão |
-| errors | Erros registrados durante o processamento |
-
-Os contadores representam a sessão atual e são reiniciados
-a cada execução.
-
-O total de fotos únicas registradas é consultado diretamente
-no SQLite e permanece disponível entre execuções.
-
-O percentual de progresso representa mensagens visitadas,
-incluindo mensagens ignoradas ou com erros.
-
-## Retomando uma extração
-
-Caso seja necessário interromper a aplicação, pressione:
-
-```text
-Ctrl+C
-```
-
-Para continuar, execute novamente:
-
-```bash
-python main.py
-```
-
-Ou utilizando Docker:
-
-```bash
-docker compose run --rm extrator
-```
-
-Não exclua o arquivo `progresso.sqlite3` caso queira preservar
-o histórico de processamento e deduplicação.
-
-## Reproduzindo o benchmark
-
-Para realizar um novo benchmark sem interferência de
-checkpoints anteriores, utilize diretórios separados.
-
-### Extração otimizada
-
-```dotenv
-OUTPUT_PATH=./benchmark-optimized
-FULL_SCAN=false
-```
-
-### Extração integral
-
-```dotenv
-OUTPUT_PATH=./benchmark-full
-FULL_SCAN=true
-```
-
-Execute a aplicação uma vez para cada configuração.
-
-### Execução incremental
-
-Após finalizar a extração otimizada, execute novamente
-utilizando o mesmo diretório e as mesmas regras.
-
-Compare os resultados registrados nos arquivos de log.
-
-Para validar a completude da extração, compare também
-os conjuntos de hashes registrados no SQLite de cada
-diretório.
-
-A igualdade na quantidade de imagens, isoladamente,
-não garante que os conjuntos de arquivos sejam idênticos.
+Os logs e o banco SQLite são armazenados no diretório
+de saída.
 
 ## Segurança e privacidade
 
-- Conexão IMAP protegida por SSL/TLS.
-- Acesso às mensagens em modo somente leitura.
-- Utilização de senhas de aplicativo.
-- Credenciais configuradas por variáveis de ambiente.
-- Armazenamento local das imagens.
-- Nenhum envio de imagens para serviços externos.
-- Nenhuma exclusão de mensagens no servidor de e-mail.
+- O acesso IMAP utiliza TLS.
+- As pastas IMAP são abertas em modo somente leitura.
+- A aplicação não exclui mensagens do servidor.
+- Os arquivos MBOX são utilizados como fonte de leitura.
+- As credenciais são configuradas por variáveis de ambiente.
+- A extração MBOX pode ser realizada inteiramente offline.
+- O arquivo .env não deve ser versionado.
+- Logs, bancos SQLite e imagens podem conter dados pessoais.
 
-Nunca versione:
+Mantenha uma cópia independente dos arquivos MBOX antes
+de excluir mensagens da conta original.
 
-- Arquivos `.env`.
-- Senhas de aplicativo.
-- Bancos SQLite.
-- Logs contendo informações pessoais.
-- Imagens extraídas.
-
-O `.gitignore` protege o diretório padrão `output/`.
-
-Caso utilize outros diretórios de saída dentro do
-repositório, adicione-os ao `.gitignore`.
-
-## Limitações
-
-- Não extrai imagens disponibilizadas apenas por links externos.
-- Não extrai imagens contidas em arquivos compactados.
-- Não interpreta anexos proprietários como winmail.dat.
-- Estruturas MIME malformadas podem exigir tratamento adicional.
-- A deduplicação considera igualdade binária, não similaridade visual.
-- Arquivos existentes que não estejam registrados no SQLite
-  não são indexados automaticamente.
-- Não verifica continuamente a integridade dos arquivos já registrados.
-- O contador de duplicatas não é acumulado entre sessões.
-- Não possui suporte à autenticação OAuth.
-- O processamento é sequencial, sem paralelismo.
-- Mensagens grandes podem elevar o consumo de memória.
-- A compatibilidade com Yahoo ainda precisa ser validada.
-
-## Próximos passos
-
-- Benchmark com caixas de e-mail de maior volume.
-- Monitoramento do consumo de memória.
-- Medição do volume de dados transferidos.
-- Avaliação de processamento concorrente.
-- Suporte à autenticação OAuth.
 
 ## Autor
 
-**Caio Hernandes**
-
-Estudante de Análise e Desenvolvimento de Sistemas — FATEC São Paulo.
+Caio Hernandes
 
 GitHub: https://github.com/Caio-Hernandes

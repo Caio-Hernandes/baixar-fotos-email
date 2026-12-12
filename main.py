@@ -1,4 +1,9 @@
 import email
+import mailbox
+import json
+from email.utils import parsedate_to_datetime
+import os
+from dotenv import load_dotenv
 import base64
 import quopri
 from email.parser import BytesParser
@@ -13,26 +18,72 @@ from email import policy
 from getpass import getpass
 from pathlib import Path
 from logging.handlers import RotatingFileHandler
-import os
-from dotenv import load_dotenv
-
 
 load_dotenv(Path(__file__).resolve().parent / '.env')
+
+
+def env_bool(name, default):
+    value = os.getenv(name, str(default)).strip().lower()
+    if value not in {'true', 'false', '1', '0'}:
+        raise ValueError(f'{name}: use true ou false')
+    return value in {'true', '1'}
+
+
+def positive_int(name, default):
+    value = int(os.getenv(name, str(default)))
+    if value <= 0:
+        raise ValueError(f'{name} deve ser positivo')
+    return value
+
 
 EMAIL = os.getenv('EMAIL', '').strip()
 OUTPUT_PATH = Path(os.getenv('OUTPUT_PATH', './output')).expanduser()
 HOSTS = {'gmail.com': 'imap.gmail.com', 'googlemail.com': 'imap.gmail.com', 'yahoo.com': 'imap.mail.yahoo.com', 'yahoo.com.br': 'imap.mail.yahoo.com'}
 EXTENSIONS = {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.tif', '.tiff', '.heic', '.heif', '.avif'}
-INCLUDE_INLINE = os.getenv('INCLUDE_INLINE', 'true').lower() == 'true'
-TEST_LIMIT = int(os.getenv('TEST_LIMIT')) if os.getenv('TEST_LIMIT') else None
-BATCH_SIZE = int(os.getenv('BATCH_SIZE', '200'))
-HOST_OVERRIDE = os.getenv('IMAP_HOST') or None
-FULL_SCAN = os.getenv('FULL_SCAN', 'false').lower() == 'true'
-MAX_ATTEMPTS = int(os.getenv('MAX_ATTEMPTS', '3'))
-TIMEOUT = int(os.getenv('TIMEOUT', '90'))
-IMAP_PORT = int(os.getenv('IMAP_PORT', '993'))
+INCLUDE_INLINE = env_bool('INCLUDE_INLINE', True)
+TEST_LIMIT = positive_int('TEST_LIMIT', 100) if os.getenv('TEST_LIMIT', '').strip() else None
+BATCH_SIZE = positive_int('BATCH_SIZE', 200)
+HOST_OVERRIDE = os.getenv('IMAP_HOST', '').strip() or None
+FULL_SCAN = env_bool('FULL_SCAN', False)
+MAX_ATTEMPTS = positive_int('MAX_ATTEMPTS', 3)
+TIMEOUT = positive_int('TIMEOUT', 90)
+IMAP_PORT = positive_int('IMAP_PORT', 993)
 EXCLUDE_FLAGS = {b'\\trash', b'\\junk', b'\\spam', b'\\noselect'}
+SOURCE_TYPE = os.getenv('SOURCE_TYPE', 'imap').lower()
+MBOX_PATH = Path(os.getenv('MBOX_PATH', '')).expanduser()
+ORGANIZATION_MODE = os.getenv('ORGANIZATION_MODE', 'year').lower()
+DEDUPLICATION_MODE = os.getenv('DEDUPLICATION_MODE', 'global').lower()
 log = logging.getLogger('extracao')
+
+
+def decode_folder(name):
+    def decode(match):
+        value = match.group(1)
+        if not value:
+            return '&'
+        try:
+            return base64.b64decode(value.replace(',', '/') + '=' * (-len(value) % 4), validate=True).decode('utf-16-be')
+        except (ValueError, UnicodeError):
+            return match.group(0)
+    return re.sub(r'&([A-Za-z0-9+,]*)-', decode, name)
+
+
+def folder_component(name):
+    decoded = decode_folder(name)
+    clean = safe_name(decoded)
+    if clean != decoded:
+        clean += '_' + hashlib.sha256(decoded.encode()).hexdigest()[:10]
+    return clean
+
+
+def imap_folder_parts(folder, delimiter):
+    name = re.sub(rb'\\(.)', rb'\1', folder[1:-1]).decode('utf-8', errors='replace')
+    return tuple(folder_component(x) for x in (name.split(delimiter) if delimiter else [name]))
+
+
+def rules_key():
+    return f'v4-{INCLUDE_INLINE}-{FULL_SCAN}-{ORGANIZATION_MODE}-{DEDUPLICATION_MODE}'
+
 
 
 def setup():
@@ -66,17 +117,20 @@ def folders(client, host):
         if not match:
             raise RuntimeError(f'LIST não reconhecido: {row!r}')
         flags, name = match.groups()
+        delimiter_match = re.match(rb'\(.*?\) ("(?:\\.|[^"\\])*"|NIL) ', row)
+        raw_delimiter = delimiter_match.group(1)
+        delimiter = None if raw_delimiter == b'NIL' else re.sub(rb'\\(.)', rb'\1', raw_delimiter[1:-1]).decode()
         flags = set(flags.lower().split())
         if EXCLUDE_FLAGS & flags:
             continue
         name = name if name.startswith(b'"') else b'"' + name.replace(b'\\', b'\\\\').replace(b'"', b'\\"') + b'"'
-        if host == 'imap.gmail.com' and b'\\all' in flags:
-            return [name]
-        eligible.append(name)
-    if host == 'imap.gmail.com':
-        for name in eligible:
+        if host == 'imap.gmail.com' and ORGANIZATION_MODE == 'year' and DEDUPLICATION_MODE == 'global' and b'\\all' in flags:
+            return [(name, delimiter)]
+        eligible.append((name, delimiter))
+    if host == 'imap.gmail.com' and ORGANIZATION_MODE == 'year' and DEDUPLICATION_MODE == 'global':
+        for name, delimiter in eligible:
             if name.lower() in (b'"[gmail]/all mail"', b'"[googlemail]/all mail"'):
-                return [name]
+                return [(name, delimiter)]
         log.warning('All Mail não localizada; percorrendo pastas disponíveis.')
     return eligible
 
@@ -89,7 +143,8 @@ def safe_name(name):
     return stem[:100] + suffix[:15]
 
 
-def save_images(msg, year, db, stats):
+def save_images(msg, year, db, stats, parts=(), message_key=""):
+    image_index = 0
     for part in msg.walk():
         if part.is_multipart():
             continue
@@ -102,26 +157,27 @@ def save_images(msg, year, db, stats):
         payload = part.get_payload(decode=True)
         if not payload:
             raise ValueError(f'Imagem vazia ou inválida: {name!r}')
-
         digest = hashlib.sha256(payload).hexdigest()
-        previous = db.execute('SELECT path FROM photos WHERE hash=?', (digest,)).fetchone()
-
+        image_index += 1
+        scope = json.dumps([ORGANIZATION_MODE, DEDUPLICATION_MODE, list(parts) if DEDUPLICATION_MODE == 'folder' else [], [message_key, image_index] if DEDUPLICATION_MODE == 'none' else []], ensure_ascii=False)
+        previous = db.execute('SELECT path FROM photos_v4 WHERE scope=? AND hash=?', (scope, digest)).fetchone()
         if previous and (OUTPUT_PATH / previous[0]).is_file():
             stats['duplicates'] += 1
-            log.info('Duplicata: %s | Original: %s | Total: %d', name, previous[0], stats['duplicates'])
+            log.info('Foto já registrada: %s', previous[0])
             continue
-
         if not name:
             ext = {'jpeg': 'jpg', 'svg+xml': 'svg', 'x-icon': 'ico'}.get(mime.split('/')[-1], mime.split('/')[-1])
             name = f'foto_{digest[:12]}.{ext}'
-
-        folder = OUTPUT_PATH / year
-        folder.mkdir(exist_ok=True)
+        layout = {'year': (year,), 'folder': parts, 'folder_year': (*parts, year), 'year_folder': (year, *parts)}
+        folder = OUTPUT_PATH.joinpath(*layout[ORGANIZATION_MODE])
+        folder.mkdir(parents=True, exist_ok=True)
         clean = safe_name(name)
+        if DEDUPLICATION_MODE == "none":
+            clean = f"{Path(clean).stem}_{hashlib.sha256(scope.encode()).hexdigest()[:20]}{Path(clean).suffix}"
         target = folder / clean
         counter = 1
-
         while target.exists():
+            # Recupera arquivo escrito antes de eventual interrupção do SQLite.
             with target.open('rb') as f:
                 h = hashlib.sha256()
                 for chunk in iter(lambda: f.read(65536), b''):
@@ -130,7 +186,6 @@ def save_images(msg, year, db, stats):
                 break
             target = folder / f'{Path(clean).stem}_{counter}{Path(clean).suffix}'
             counter += 1
-
         if not target.exists():
             temp = target.with_name(target.name + '.part')
             with temp.open('wb') as f:
@@ -140,9 +195,7 @@ def save_images(msg, year, db, stats):
             log.info('Foto salva: %s (%d bytes)', target.name, len(payload))
         else:
             stats['duplicates'] += 1
-            log.info('Duplicata: %s | Original: %s | Total: %d', name, target.name, stats['duplicates'])
-
-        db.execute('INSERT OR REPLACE INTO photos VALUES (?, ?)', (digest, str(target.relative_to(OUTPUT_PATH))))
+        db.execute('INSERT OR REPLACE INTO photos_v4 VALUES (?, ?, ?)', (scope, digest, str(target.relative_to(OUTPUT_PATH))))
         db.commit()
 
 
@@ -228,7 +281,7 @@ def candidates(client, uids):
                 continue
             fields = dict(zip(attrs[::2], attrs[1::2]))
             uid, date, body = fields[b'UID'], fields[b'INTERNALDATE'], fields[b'BODYSTRUCTURE']
-        except (ValueError, IndexError, KeyError, TypeError, RecursionError):
+        except (ValueError, IndexError, KeyError, TypeError, AttributeError, RecursionError):
             continue
         if uid not in result:
             continue
@@ -259,7 +312,8 @@ def partial_message(client, uid, section):
     return msg
 
 
-def process_folder(client, folder, db, stats):
+def process_folder(client, folder, db, stats, delimiter=None):
+    parts = imap_folder_parts(folder, delimiter)
     status, data = client.select(folder, readonly=True)
     if status != 'OK':
         raise RuntimeError(f'SELECT falhou: {data!r}')
@@ -275,7 +329,7 @@ def process_folder(client, folder, db, stats):
         uids = uids[-TEST_LIMIT:]
     total = len(uids)
     start = time.monotonic()
-    rules = f'v3-inline-{int(INCLUDE_INLINE)}-full-{int(FULL_SCAN)}'
+    rules = rules_key()
     log.info('Pasta %r: %d mensagens', folder, total)
     for offset in range(0, total, BATCH_SIZE):
         batch = uids[offset:offset+BATCH_SIZE]
@@ -291,10 +345,12 @@ def process_folder(client, folder, db, stats):
             key = (EMAIL.lower(), folder, validity, int(uid), rules)
             try:
                 sections, year = possible[uid]
+                if DEDUPLICATION_MODE == 'none':
+                    sections = None
                 if sections:
                     try:
                         for section in sections:
-                            save_images(partial_message(client, uid, section), year, db, stats)
+                            save_images(partial_message(client, uid, section), year, db, stats, parts, repr(key))
                         stats['partial'] += 1
                     except (imaplib.IMAP4.abort, OSError):
                         raise
@@ -311,7 +367,7 @@ def process_folder(client, folder, db, stats):
                     date = re.search(rb'INTERNALDATE "\s*\d{1,2}-[A-Za-z]{3}-(\d{4}) ', item[0])
                     year = date.group(1).decode() if date else 'ano_desconhecido'
                     msg = email.message_from_bytes(item[1], policy=policy.default)
-                    save_images(msg, year, db, stats)
+                    save_images(msg, year, db, stats, parts, repr(key))
                     stats['downloaded'] += 1
                 elif not sections:
                     stats['filtered'] += 1
@@ -330,6 +386,62 @@ def process_folder(client, folder, db, stats):
         log.info('Pasta %r: %d/%d (%.1f%%) | %.1f emails/s | ETA %.0fs | sessão: %s', folder, done, total, 100*done/total, speed, (total-done)/speed, stats)
 
 
+def process_mbox(db, stats):
+    if not os.getenv('MBOX_PATH') or not MBOX_PATH.is_dir():
+        raise ValueError('Configure MBOX_PATH com o diretório do Thunderbird')
+    if OUTPUT_PATH.resolve().is_relative_to(MBOX_PATH.resolve()):
+        raise ValueError('OUTPUT_PATH deve ficar fora do perfil Thunderbird')
+    for path in sorted(MBOX_PATH.rglob('*')):
+        if not path.is_file() or path.is_symlink():
+            continue
+        with path.open('rb') as f:
+            if not f.read(5) == b'From ':
+                continue
+        relative = path.relative_to(MBOX_PATH)
+        parts = tuple(folder_component(x[:-4] if x.endswith('.sbd') and i < len(relative.parts)-1 else x) for i, x in enumerate(relative.parts))
+        before = path.stat()
+        box = mailbox.mbox(path, create=False)
+        try:
+            keys = list(box.iterkeys())
+            if TEST_LIMIT is not None:
+                keys = keys[-TEST_LIMIT:]
+            log.info('MBOX %s: %d mensagens', relative, len(keys))
+            start = time.monotonic()
+            occurrences = {}
+            for i, key in enumerate(keys, 1):
+                try:
+                    raw = box.get_bytes(key)
+                    digest = hashlib.sha256(raw).hexdigest()
+                    occurrences[digest] = occurrences.get(digest, 0) + 1
+                    identity = (str(MBOX_PATH.resolve()), str(relative), digest, occurrences[digest], rules_key())
+                    if db.execute('SELECT 1 FROM processed_mbox WHERE source=? AND folder=? AND digest=? AND occurrence=? AND rules=?', identity).fetchone():
+                        stats['skipped'] += 1
+                        continue
+                    msg = BytesParser(policy=policy.default).parsebytes(raw)
+                    if msg.get('X-Mozilla-Status') and int(msg['X-Mozilla-Status'], 16) & 0x0400:
+                        raise ValueError('Mensagem parcial/offline incompleta')
+                    try:
+                        year = str(parsedate_to_datetime(str(msg['Date'])).year)
+                    except (ValueError, TypeError, OverflowError, AttributeError):
+                        year = 'ano_desconhecido'
+                    save_images(msg, year, db, stats, parts, repr(identity))
+                    db.execute('INSERT INTO processed_mbox VALUES (?, ?, ?, ?, ?)', identity)
+                    db.commit()
+                    stats['processed'] += 1
+                except Exception:
+                    db.rollback()
+                    stats['errors'] += 1
+                    log.exception('Erro MBOX %s mensagem %s', relative, key)
+                finally:
+                    if i % BATCH_SIZE == 0 or i == len(keys):
+                        log.info('MBOX %s: %d/%d | %.1f emails/s | %s', relative, i, len(keys), i / max(time.monotonic()-start, .001), stats)
+        finally:
+            box.close()
+        after = path.stat()
+        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            raise RuntimeError('MBOX alterado durante leitura; feche Thunderbird e execute novamente')
+
+
 def close(client):
     if client:
         try:
@@ -339,30 +451,37 @@ def close(client):
 
 
 def main():
-    if not EMAIL or '@' not in EMAIL:
+    if SOURCE_TYPE not in {'imap', 'mbox'} or ORGANIZATION_MODE not in {'year', 'folder', 'folder_year', 'year_folder'} or DEDUPLICATION_MODE not in {'global', 'folder', 'none'}:
+        raise ValueError('Configuração de fonte, organização ou deduplicação inválida')
+    if SOURCE_TYPE == 'imap' and (not EMAIL or '@' not in EMAIL):
         raise ValueError('Configure EMAIL no .env')
     setup()
     host = HOST_OVERRIDE or HOSTS.get(EMAIL.rsplit('@', 1)[-1].lower())
-    if not host:
+    if SOURCE_TYPE == 'imap' and not host:
         raise ValueError('Provedor não suportado')
     if TEST_LIMIT is not None and TEST_LIMIT <= 0:
         raise ValueError('TEST_LIMIT deve ser positivo ou None')
-    password = os.getenv('APP_PASSWORD') or getpass('Senha de aplicativo: ')
+    password = (os.getenv('APP_PASSWORD') or getpass('Senha de aplicativo: ')) if SOURCE_TYPE == 'imap' else None
     stats = dict(processed=0, skipped=0, downloaded=0, partial=0, filtered=0, saved=0, duplicates=0, errors=0)
     client = None
     with sqlite3.connect(OUTPUT_PATH / 'progresso.sqlite3') as db:
         db.executescript('''CREATE TABLE IF NOT EXISTS processed_v3 (account TEXT, folder BLOB, validity TEXT, uid INTEGER, rules TEXT, PRIMARY KEY(account, folder, validity, uid, rules));
-        CREATE TABLE IF NOT EXISTS photos (hash TEXT PRIMARY KEY, path TEXT NOT NULL);''')
+        CREATE TABLE IF NOT EXISTS photos (hash TEXT PRIMARY KEY, path TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS photos_v4 (scope TEXT, hash TEXT, path TEXT NOT NULL, PRIMARY KEY(scope, hash));
+        CREATE TABLE IF NOT EXISTS processed_mbox (source TEXT, folder TEXT, digest TEXT, occurrence INTEGER, rules TEXT, PRIMARY KEY(source, folder, digest, occurrence, rules));''')
         try:
+            if SOURCE_TYPE == 'mbox':
+                process_mbox(db, stats)
+                return
             client = connect(host, password)
             names = folders(client, host)
             log.info('Servidor: %s | Pastas: %r', host, names)
-            for folder in names:
+            for folder, delimiter in names:
                 for attempt in range(1, MAX_ATTEMPTS+1):
                     try:
                         if client is None:
                             client = connect(host, password)
-                        process_folder(client, folder, db, stats)
+                        process_folder(client, folder, db, stats, delimiter)
                         break
                     except (imaplib.IMAP4.abort, OSError):
                         log.exception('Falha de conexão/I/O: tentativa %d/%d', attempt, MAX_ATTEMPTS)
@@ -376,7 +495,7 @@ def main():
         finally:
             close(client)
             log.info('Resumo da sessão: %s', stats)
-            log.info('Fotos únicas registradas: %d', db.execute('SELECT COUNT(*) FROM photos').fetchone()[0])
+            log.info('Registros de fotos V4: %d', db.execute('SELECT COUNT(*) FROM photos_v4').fetchone()[0])
 
 
 if __name__ == '__main__':
